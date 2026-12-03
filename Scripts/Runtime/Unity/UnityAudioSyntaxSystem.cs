@@ -61,10 +61,14 @@ namespace RoyTheunissen.AudioSyntax
             get
             {
                 if (cachedInstance == null)
-                {
                     cachedInstance = new UnityAudioSyntaxSystem();
+
+                // Initialization fails if the settings can't be found yet, for example while the editor is still
+                // importing the project on startup. Keep trying until it succeeds, rather than staying broken for the
+                // rest of the session (with domain reloading disabled, that's until scripts are recompiled).
+                if (!cachedInstance.didInitialize)
                     cachedInstance.Initialize();
-                }
+
                 return cachedInstance;
             }
         }
@@ -99,7 +103,11 @@ namespace RoyTheunissen.AudioSyntax
                     Object.DestroyImmediate(allAudioSources[i].gameObject);
                 }
             }
-            Instance.audioSourcesPool.Cleanup();
+
+            // Doesn't go through Instance: that would initialize the system, which fails while the editor is still
+            // importing the project on startup and the settings can't be found yet.
+            if (cachedInstance != null && cachedInstance.didInitialize)
+                cachedInstance.audioSourcesPool.Cleanup();
         }
         
         private static void OnEditorUpdate()
@@ -114,12 +122,20 @@ namespace RoyTheunissen.AudioSyntax
             if (didInitialize)
                 return;
 
+            // The settings can't be found yet while the editor is still importing the project on startup. Don't throw
+            // here: Instance is also used every editor frame to update the playbacks, which doesn't need the settings.
+            // Playing a sound does, and GetAudioSourceForPlayback reports it if it's still not initialized by then.
+            UnityAudioSyntaxSettings settings = UnityAudioSyntaxSettings.Instance;
+            if (settings == null)
+                return;
+
+            // Only marked as initialized once the settings were found, so that a failed attempt is retried.
             didInitialize = true;
-            
+
             onEventPlaybackCallbackReceivers.Clear();
 
-            this.audioSourcePooledPrefab = UnityAudioSyntaxSettings.Instance.AudioSourcePooledPrefab;
-            this.defaultMixerGroup = UnityAudioSyntaxSettings.Instance.DefaultMixerGroup;
+            this.audioSourcePooledPrefab = settings.AudioSourcePooledPrefab;
+            this.defaultMixerGroup = settings.DefaultMixerGroup;
 
             int defaultCapacity = 4;
 #if UNITY_EDITOR
@@ -161,6 +177,14 @@ namespace RoyTheunissen.AudioSyntax
         
         public AudioSource GetAudioSourceForPlayback()
         {
+            if (!didInitialize)
+            {
+                throw new InvalidOperationException(
+                    $"Tried to play a sound, but the Unity Audio Syntax system couldn't initialize because the " +
+                    $"{nameof(UnityAudioSyntaxSettings)} asset could not be found. If the project is still being " +
+                    $"imported, this resolves itself once the settings asset has been imported.");
+            }
+
 #if UNITY_EDITOR
             // Apparently this extra check is needed because preview audio sources can get lost sometimes, it seems.
             if (!Application.isPlaying)
@@ -187,6 +211,10 @@ namespace RoyTheunissen.AudioSyntax
 
         private void CullDestroyedAudioSources()
         {
+            // There is no pool yet if the system couldn't initialize.
+            if (!didInitialize)
+                return;
+
             for (int i = audioSourcesPool.AllObjects.Count - 1; i >= 0; i--)
             {
                 if (audioSourcesPool.AllObjects[i] == null)
